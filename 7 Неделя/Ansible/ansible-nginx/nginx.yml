@@ -1,0 +1,6 @@
+---
+- name: nginx web srv
+  hosts: web
+  become: true
+  roles:
+    - nginx
