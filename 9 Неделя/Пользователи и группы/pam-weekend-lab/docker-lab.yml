@@ -1,0 +1,55 @@
+---
+- name: Grant Docker access to a dedicated user
+  hosts: pam_servers
+  become: true
+  tasks:
+    - name: Install Docker from the Ubuntu repositories
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Start and enable the Docker service
+      ansible.builtin.systemd_service:
+        name: docker.service
+        state: started
+        enabled: true
+
+    - name: Create the Docker operator account
+      ansible.builtin.user:
+        name: otusdocker
+        shell: /bin/bash
+        groups: docker
+        append: true
+        create_home: true
+
+    - name: Create the SSH directory for the Docker operator
+      ansible.builtin.file:
+        path: /home/otusdocker/.ssh
+        state: directory
+        owner: otusdocker
+        group: otusdocker
+        mode: "0700"
+
+    - name: Install the Docker operator's public SSH key
+      ansible.builtin.copy:
+        src: .vagrant/otusdocker.pub
+        dest: /home/otusdocker/.ssh/authorized_keys
+        owner: otusdocker
+        group: otusdocker
+        mode: "0600"
+
+    - name: Limit the sudo rule to the exact Docker restart command
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/70-otusdocker-docker-restart
+        content: |
+          otusdocker ALL=(root) NOPASSWD: /usr/bin/systemctl restart docker.service
+        owner: root
+        group: root
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+
+    - name: Validate the full sudoers configuration
+      ansible.builtin.command: /usr/sbin/visudo -c
+      changed_when: false

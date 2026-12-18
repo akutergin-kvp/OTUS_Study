@@ -1,0 +1,98 @@
+---
+- name: Configure weekend login restrictions
+  hosts: pam_servers
+  become: true
+  tasks:
+    - name: Check the effective SSH configuration
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: sshd_config
+      changed_when: false
+
+    - name: Verify that SSH uses PAM
+      ansible.builtin.assert:
+        that:
+          - "'usepam yes' in sshd_config.stdout_lines"
+        fail_msg: "Set UsePAM yes, validate the configuration with sshd -t, and reload the SSH service."
+
+    - name: Create the PAM exemption group
+      ansible.builtin.group:
+        name: pam_admins
+        state: present
+
+    - name: Create test users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        shell: /bin/bash
+        create_home: true
+        state: present
+      loop:
+        - otus
+        - otusadm
+
+    - name: Add administrators and the service account to the exemption group
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: pam_admins
+        append: true
+      loop:
+        - root
+        - vagrant
+        - otusadm
+
+    - name: Create SSH directories
+      ansible.builtin.file:
+        path: "/home/{{ item }}/.ssh"
+        state: directory
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0700"
+      loop:
+        - otus
+        - otusadm
+
+    - name: Install public SSH keys for test users
+      ansible.builtin.copy:
+        src: ".vagrant/{{ item }}.pub"
+        dest: "/home/{{ item }}/.ssh/authorized_keys"
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0600"
+      loop:
+        - otus
+        - otusadm
+
+    - name: Create the holiday calendar directory
+      ansible.builtin.file:
+        path: /etc/security/pam-weekend
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the holiday calendar
+      ansible.builtin.copy:
+        src: files/holidays.txt
+        dest: /etc/security/pam-weekend/holidays.txt
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the PAM script and validate its syntax
+      ansible.builtin.copy:
+        src: files/pam-weekend-access
+        dest: /usr/local/sbin/pam-weekend-access
+        owner: root
+        group: root
+        mode: "0755"
+        validate: /bin/sh -n %s
+
+    - name: Add the PAM check for SSH and console logins
+      ansible.builtin.lineinfile:
+        path: "/etc/pam.d/{{ item }}"
+        regexp: '^account\s+required\s+pam_exec\.so.*\/usr\/local\/sbin\/pam-weekend-access$'
+        line: "account required pam_exec.so type=account quiet /usr/local/sbin/pam-weekend-access"
+        insertbefore: BOF
+        backup: true
+      loop:
+        - sshd
+        - login

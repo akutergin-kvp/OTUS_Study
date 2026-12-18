@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+export TZ=Europe/Moscow
+
+calendar_dir=/etc/security/pam-weekend
+holiday_file="$calendar_dir/holidays.txt"
+override_file="$calendar_dir/test-date"
+username=${PAM_USER:-}
+
+[ -n "$username" ] || exit 1
+groups=$(/usr/bin/id -Gn -- "$username") || exit 1
+
+case " $groups " in
+    *" pam_admins "*) exit 0 ;;
+esac
+
+if [ -e "$override_file" ]; then
+    IFS= read -r today < "$override_file" || exit 1
+    normalized=$(/usr/bin/date --date="$today" +%F) || exit 1
+    [ "$today" = "$normalized" ] || exit 1
+else
+    today=$(/usr/bin/date +%F) || exit 1
+fi
+
+weekday=$(/usr/bin/date --date="$today" +%u) || exit 1
+case "$weekday" in
+    1|2|3|4|5) exit 0 ;;
+    6|7)
+        if /usr/bin/grep -Fxq -- "$today" "$holiday_file"; then
+            exit 0
+        fi
+        /usr/bin/logger -t pam-weekend -- "denied user=$username date=$today service=${PAM_SERVICE:-unknown}"
+        exit 1
+        ;;
+    *) exit 1 ;;
+esac
