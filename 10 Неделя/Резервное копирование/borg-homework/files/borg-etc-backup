@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+exec 9>/run/lock/borg-etc.lock
+if ! flock -n 9; then
+    echo 'Backup already running'
+    exit 1
+fi
+
+archive="etc-$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+echo "Starting backup archive=$archive"
+/usr/local/sbin/borg-lab create --stats --compression lz4 "::$archive" /etc
+/usr/local/sbin/borg-etc-retention.py --apply
+echo "Backup completed archive=$archive"

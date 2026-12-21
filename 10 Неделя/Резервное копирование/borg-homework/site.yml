@@ -1,0 +1,221 @@
+---
+- name: Install Borg on both VMs
+  hosts: all
+  become: true
+  tasks:
+    - name: Install BorgBackup
+      ansible.builtin.apt:
+        name: borgbackup
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Get the installed Borg version
+      ansible.builtin.command: borg --version
+      register: borg_version
+      changed_when: false
+
+    - name: Verify that both VMs run the same Borg 1.2 version
+      ansible.builtin.assert:
+        that:
+          - borg_version.stdout is match('^borg 1[.]2[.]')
+          - borg_version.stdout == hostvars['backup_server'].borg_version.stdout
+
+- name: Prepare keys and utilities on the backup client
+  hosts: backup_clients
+  become: true
+  tasks:
+    - name: Create the private Borg configuration directory
+      ansible.builtin.file:
+        path: /root/.config/borg-lab
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Generate the client's SSH key pair
+      ansible.builtin.command:
+        argv:
+          - ssh-keygen
+          - -q
+          - -t
+          - ed25519
+          - -N
+          - ""
+          - -f
+          - /root/.config/borg-lab/id_ed25519
+        creates: /root/.config/borg-lab/id_ed25519
+
+    - name: Read the client's public SSH key
+      ansible.builtin.slurp:
+        src: /root/.config/borg-lab/id_ed25519.pub
+      register: borg_client_public_key
+
+    - name: Generate the Borg passphrase
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 077
+          temp_file=$(mktemp /root/.config/borg-lab/passphrase.XXXXXX)
+          trap 'rm -f -- "$temp_file"' EXIT
+          openssl rand -hex 32 > "$temp_file"
+          mv -- "$temp_file" /root/.config/borg-lab/passphrase
+        executable: /bin/bash
+        creates: /root/.config/borg-lab/passphrase
+      no_log: true
+
+    - name: Install the client scripts
+      ansible.builtin.copy:
+        src: "files/{{ item }}"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - borg-lab
+        - borg-etc-backup
+        - borg-etc-retention.py
+
+- name: Mount backup storage and configure the Borg server
+  hosts: backup_servers
+  become: true
+  tasks:
+    - name: Prepare the backup disk and get its UUID
+      ansible.builtin.script: files/borg-lab-disk.sh
+      register: borg_disk
+      changed_when: "'FORMATTED_BORG_LAB_DISK' in borg_disk.stdout"
+
+    - name: Mount the backup disk and add its fstab entry
+      ansible.posix.mount:
+        path: /var/backup
+        src: "UUID={{ borg_disk.stdout_lines[-1] | trim }}"
+        fstype: ext4
+        opts: defaults
+        dump: "0"
+        passno: "2"
+        state: mounted
+
+    - name: Verify that backup storage is mounted
+      ansible.builtin.command: mountpoint -q /var/backup
+      changed_when: false
+
+    - name: Create the Borg user account
+      ansible.builtin.user:
+        name: borg
+        home: /home/borg
+        create_home: true
+        shell: /bin/sh
+
+    - name: Create the SSH and repository directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: borg
+        group: borg
+        mode: "0700"
+      loop:
+        - /home/borg/.ssh
+        - /var/backup/client-etc
+
+    - name: Install the restricted Borg server wrapper
+      ansible.builtin.copy:
+        src: files/borg-lab-serve
+        dest: /usr/local/sbin/borg-lab-serve
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Restrict the client's SSH key to Borg access
+      ansible.builtin.copy:
+        dest: /home/borg/.ssh/authorized_keys
+        content: |
+          from="192.168.56.61",restrict,command="/usr/local/sbin/borg-lab-serve" {{ hostvars['client'].borg_client_public_key.content | b64decode | trim }}
+        owner: borg
+        group: borg
+        mode: "0600"
+
+    - name: Read the server's public SSH host key
+      ansible.builtin.slurp:
+        src: /etc/ssh/ssh_host_ed25519_key.pub
+      register: borg_server_host_key
+
+    - name: Check whether the repository configuration exists
+      ansible.builtin.stat:
+        path: /var/backup/client-etc/config
+      register: borg_repo_config
+
+- name: Initialize the repository and enable the backup timer
+  hosts: backup_clients
+  become: true
+  tasks:
+    - name: Pin the server's SSH host key in known_hosts
+      ansible.builtin.copy:
+        dest: /root/.config/borg-lab/known_hosts
+        content: |
+          192.168.56.60 {{ (hostvars['backup_server'].borg_server_host_key.content | b64decode).split()[:2] | join(' ') }}
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Initialize the encrypted repository
+      ansible.builtin.command: /usr/local/sbin/borg-lab init --encryption=repokey
+      when: not hostvars['backup_server'].borg_repo_config.stat.exists
+
+    - name: Verify access to the repository
+      ansible.builtin.command: /usr/local/sbin/borg-lab info
+      changed_when: false
+
+    - name: Create a marker file to verify restores
+      ansible.builtin.copy:
+        dest: /etc/borg-lab-marker
+        content: "BORG_BACKUP_OK\n"
+        owner: root
+        group: root
+        mode: "0644"
+        force: false
+
+    - name: Create the journald configuration directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Enable persistent journald storage with a size limit
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/60-borg-lab.conf
+        content: |
+          [Journal]
+          Storage=persistent
+          SystemMaxUse=100M
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart journald
+
+    - name: Apply the journald configuration before starting the timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Install the systemd service and timer units
+      ansible.builtin.copy:
+        src: "files/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - borg-etc.service
+        - borg-etc.timer
+      register: borg_unit_files
+
+    - name: Enable the five-minute backup timer
+      ansible.builtin.systemd_service:
+        name: borg-etc.timer
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if borg_unit_files.changed else 'started' }}"
+
+  handlers:
+    - name: Restart journald
+      ansible.builtin.systemd_service:
+        name: systemd-journald
+        state: restarted

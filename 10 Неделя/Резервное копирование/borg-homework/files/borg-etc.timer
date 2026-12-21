@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Borg backup every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=borg-etc.service
+
+[Install]
+WantedBy=timers.target

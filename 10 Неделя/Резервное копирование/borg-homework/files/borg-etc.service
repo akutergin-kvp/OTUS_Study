@@ -1,0 +1,13 @@
+[Unit]
+Description=Save /etc to the remote Borg repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/borg-etc-backup
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=borg-etc
+TimeoutStartSec=10min

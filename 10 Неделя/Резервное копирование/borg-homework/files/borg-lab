@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+umask 077
+
+export BORG_REPO='ssh://borg@192.168.56.60/var/backup/client-etc'
+export BORG_PASSCOMMAND='/usr/bin/cat /root/.config/borg-lab/passphrase'
+export BORG_RSH='/usr/bin/ssh -F /dev/null -i /root/.config/borg-lab/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.config/borg-lab/known_hosts -o ConnectTimeout=10'
+export BORG_LOCK_WAIT=30
+export TZ=UTC
+
+exec /usr/bin/borg "$@"

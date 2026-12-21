@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+if ! /usr/bin/mountpoint -q /var/backup; then
+    echo 'Backup volume is not mounted at /var/backup' >&2
+    exit 1
+fi
+exec /usr/bin/borg serve --restrict-to-repository /var/backup/client-etc
