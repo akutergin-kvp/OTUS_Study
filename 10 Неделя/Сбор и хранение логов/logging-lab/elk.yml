@@ -1,0 +1,79 @@
+---
+- name: Deploy the ELK stack
+  hosts: elk_servers
+  become: true
+  tasks:
+    - name: Install Docker and Docker Compose
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Start and enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Save the kernel parameter for Elasticsearch
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-lab-elastic.conf
+        content: "vm.max_map_count = 1048576\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply the kernel parameter
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-lab-elastic.conf
+      changed_when: false
+
+    - name: Create the Docker Compose project directory
+      ansible.builtin.file:
+        path: /opt/logging-elk
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy the ELK configuration files
+      ansible.builtin.copy:
+        src: "files/{{ item.src }}"
+        dest: "/opt/logging-elk/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - { src: elk-compose.yml, dest: compose.yml }
+        - { src: nginx-pipeline.conf, dest: nginx-pipeline.conf }
+      register: elk_files
+
+    - name: Start the ELK containers
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: /opt/logging-elk
+      register: compose_up
+      changed_when: elk_files.changed or 'Started' in compose_up.stderr
+
+    - name: Restart Logstash to apply pipeline changes
+      ansible.builtin.command: docker compose restart logstash
+      args:
+        chdir: /opt/logging-elk
+      when: elk_files.results[1].changed
+
+    - name: Wait for the Elasticsearch health endpoint to respond
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200/_cluster/health
+        status_code: 200
+      register: elastic_health
+      until: elastic_health.status | default(0) == 200
+      retries: 36
+      delay: 5
+
+    - name: Wait for the Logstash TCP listener
+      ansible.builtin.wait_for:
+        host: 192.168.56.20
+        port: 5514
+        timeout: 180

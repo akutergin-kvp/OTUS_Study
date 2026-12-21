@@ -1,0 +1,32 @@
+ruleset(name="labNginx") {
+    if $syslogseverity <= 2 then {
+        action(type="omfile" file="/var/log/log-lab/nginx-critical.log"
+               fileCreateMode="0640")
+    }
+
+    action(type="omfwd" protocol="tcp"
+           target="{{ '192.168.56.20' if (elk_enabled | bool) else '192.168.56.15' }}"
+           port="{{ '5514' if (elk_enabled | bool) else '514' }}"
+           template="RSYSLOG_TraditionalForwardFormat"
+           action.resumeRetryCount="-1"
+           queue.type="LinkedList" queue.filename="lab-nginx-{{ 'elk' if (elk_enabled | bool) else 'log' }}"
+           queue.maxDiskSpace="128m" queue.saveOnShutdown="on")
+}
+
+input(type="imuxsock" socket="/run/nginx-lab.sock"
+      ruleset="labNginx" rateLimit.interval="0")
+
+if $syslogseverity <= 2 then {
+    action(type="omfile" file="/var/log/log-lab/system-critical.log"
+           fileCreateMode="0640")
+}
+
+action(type="omfwd" protocol="tcp" target="192.168.56.15" port="514"
+       template="RSYSLOG_SyslogProtocol23Format"
+       action.resumeRetryCount="-1"
+       queue.type="LinkedList" queue.filename="lab-system"
+       queue.maxDiskSpace="128m" queue.saveOnShutdown="on")
+
+if $syslogfacility-text == "local6" then {
+    stop
+}

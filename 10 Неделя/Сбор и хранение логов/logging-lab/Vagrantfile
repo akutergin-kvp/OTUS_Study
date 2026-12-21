@@ -1,0 +1,24 @@
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-22.04"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  machines = {
+    "web" => { ip: "192.168.56.10", memory: 1024, cpus: 1 },
+    "log" => { ip: "192.168.56.15", memory: 1024, cpus: 1 }
+  }
+
+  if ENV["WITH_ELK"] == "1"
+    machines["elk"] = { ip: "192.168.56.20", memory: 4096, cpus: 2 }
+  end
+
+  machines.each do |name, settings|
+    config.vm.define name do |machine|
+      machine.vm.hostname = name
+      machine.vm.network "private_network", ip: settings[:ip]
+      machine.vm.provider "virtualbox" do |vb|
+        vb.memory = settings[:memory]
+        vb.cpus = settings[:cpus]
+      end
+    end
+  end
+end

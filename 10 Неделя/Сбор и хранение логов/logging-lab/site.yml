@@ -1,0 +1,277 @@
+---
+- name: Configure system time and install rsyslog
+  hosts: log_servers:web_servers
+  become: true
+  tasks:
+    - name: Install system packages
+      ansible.builtin.apt:
+        name:
+          - rsyslog
+          - systemd-timesyncd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Read the current time zone
+      ansible.builtin.command: timedatectl show -p Timezone --value
+      register: local_timezone
+      changed_when: false
+
+    - name: Set the time zone to UTC
+      ansible.builtin.command: timedatectl set-timezone Etc/UTC
+      when: local_timezone.stdout not in ['Etc/UTC', 'UTC']
+
+    - name: Enable time synchronization
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        enabled: true
+        state: started
+
+- name: Configure the central rsyslog server
+  hosts: log_servers
+  become: true
+  tasks:
+    - name: Create the directory for incoming logs
+      ansible.builtin.file:
+        path: /var/log/remote
+        state: directory
+        owner: syslog
+        group: adm
+        mode: "0750"
+
+    - name: Install the receiver configuration
+      ansible.builtin.copy:
+        src: files/log-receiver.conf
+        dest: /etc/rsyslog.d/10-lab-receiver.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart rsyslog on the log server
+
+    - name: Validate the rsyslog configuration
+      ansible.builtin.command: /usr/sbin/rsyslogd -N1
+      changed_when: false
+
+    - name: Apply the receiver configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable rsyslog
+      ansible.builtin.systemd_service:
+        name: rsyslog
+        enabled: true
+        state: started
+
+    - name: Wait for the TCP listener
+      ansible.builtin.wait_for:
+        host: 192.168.56.15
+        port: 514
+        timeout: 20
+
+  handlers:
+    - name: Restart rsyslog on the log server
+      ansible.builtin.systemd_service:
+        name: rsyslog
+        state: restarted
+
+- name: Configure nginx, auditing, and log forwarding
+  hosts: web_servers
+  become: true
+  vars:
+    elk_enabled: false
+  tasks:
+    - name: Install nginx without starting it during installation
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        policy_rc_d: 101
+
+    - name: Install auditd
+      ansible.builtin.apt:
+        name: auditd
+        state: present
+
+    - name: Create the directory for critical logs
+      ansible.builtin.file:
+        path: /var/log/log-lab
+        state: directory
+        owner: syslog
+        group: adm
+        mode: "0750"
+
+    - name: Create an empty directory for testing HTTP 403 responses
+      ansible.builtin.file:
+        path: /var/www/html/lab-forbidden
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the journald configuration directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Forward system events to rsyslog
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/60-log-lab.conf
+        content: |
+          [Journal]
+          ForwardToSyslog=yes
+          MaxLevelSyslog=debug
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart journald on the web server
+
+    - name: Install the log forwarding configuration
+      ansible.builtin.template:
+        src: templates/web-rsyslog.conf.j2
+        dest: /etc/rsyslog.d/10-lab-forward.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart rsyslog on the web server
+
+    - name: Validate the rsyslog configuration
+      ansible.builtin.command: /usr/sbin/rsyslogd -N1
+      changed_when: false
+
+    - name: Apply the configuration for the local rsyslog socket
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable rsyslog on the web server
+      ansible.builtin.systemd_service:
+        name: rsyslog
+        enabled: true
+        state: started
+
+    - name: Wait for the Unix socket after rsyslog starts
+      ansible.builtin.wait_for:
+        path: /run/nginx-lab.sock
+        timeout: 20
+
+    - name: Install the nginx configuration
+      ansible.builtin.copy:
+        src: files/nginx.conf
+        dest: /etc/nginx/nginx.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/nginx -t -c %s
+      notify: Reload nginx configuration
+
+    - name: Enable nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Configure the audit log forwarding plugin
+      ansible.builtin.copy:
+        dest: /etc/audit/plugins.d/syslog.conf
+        content: |
+          active = yes
+          direction = out
+          path = /sbin/audisp-syslog
+          type = always
+          args = LOG_INFO LOG_LOCAL6
+          format = string
+        owner: root
+        group: root
+        mode: "0640"
+      register: audit_plugin_config
+
+    - name: Enable auditd
+      ansible.builtin.systemd_service:
+        name: auditd
+        enabled: true
+        state: started
+
+    - name: Check whether the audit forwarding plugin is running
+      ansible.builtin.command: pgrep -x audisp-syslog
+      register: audit_plugin_process
+      changed_when: false
+      failed_when: audit_plugin_process.rc not in [0, 1]
+      when: not ansible_check_mode
+
+    - name: Reload auditd when the plugin changed or is missing
+      ansible.builtin.command: /sbin/auditctl --signal HUP
+      when:
+        - not ansible_check_mode
+        - audit_plugin_config.changed or audit_plugin_process.rc == 1
+
+    - name: Wait for audit forwarding to start
+      ansible.builtin.command: pgrep -x audisp-syslog
+      register: audit_plugin_ready
+      changed_when: false
+      retries: 10
+      delay: 1
+      until: audit_plugin_ready.rc == 0
+      when: not ansible_check_mode
+
+    - name: Install the nginx audit rule and enable kernel auditing
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/60-nginx.rules
+        content: |
+          -w /etc/nginx/ -p wa -k nginx_config
+          -e 1
+        owner: root
+        group: root
+        mode: "0640"
+      register: nginx_audit_rules
+
+    - name: Read the kernel audit status
+      ansible.builtin.command: /sbin/auditctl -s
+      register: kernel_audit_status
+      changed_when: false
+
+    - name: Read the active nginx audit rule
+      ansible.builtin.command: /sbin/auditctl -l -k nginx_config
+      register: active_nginx_audit_rule
+      changed_when: false
+
+    - name: Load the audit rules into the kernel
+      ansible.builtin.command: /sbin/augenrules --load
+      when: >-
+        not ansible_check_mode
+        and (nginx_audit_rules.changed
+        or 'enabled 0' in kernel_audit_status.stdout_lines
+        or '/etc/nginx' not in active_nginx_audit_rule.stdout)
+
+    - name: Verify that kernel auditing is enabled
+      ansible.builtin.command: /sbin/auditctl -s
+      register: verified_audit_status
+      changed_when: false
+      failed_when: >-
+        verified_audit_status.rc != 0
+        or ('enabled 1' not in verified_audit_status.stdout_lines
+        and 'enabled 2' not in verified_audit_status.stdout_lines)
+      when: not ansible_check_mode
+
+    - name: Verify that the nginx audit rule is active
+      ansible.builtin.command: /sbin/auditctl -l -k nginx_config
+      register: verified_nginx_audit_rule
+      changed_when: false
+      failed_when: >-
+        verified_nginx_audit_rule.rc != 0
+        or '/etc/nginx' not in verified_nginx_audit_rule.stdout
+      when: not ansible_check_mode
+
+  handlers:
+    - name: Restart journald on the web server
+      ansible.builtin.systemd_service:
+        name: systemd-journald
+        state: restarted
+
+    - name: Restart rsyslog on the web server
+      ansible.builtin.systemd_service:
+        name: rsyslog
+        state: restarted
+
+    - name: Reload nginx configuration
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded
