@@ -1,0 +1,29 @@
+require "yaml"
+
+routers = YAML.safe_load(File.read(File.join(__dir__, "topology.yml"))).fetch("routers")
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "ubuntu/jammy64"
+  config.vm.boot_timeout = 1800
+  config.vm.box_check_update = false
+  config.vm.network "forwarded_port", guest: 22, host: 2222,
+    id: "ssh", host_ip: "127.0.0.1", auto_correct: true
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  routers.each do |name, router|
+    config.vm.define name do |box|
+      box.vm.hostname = name
+      box.vm.provider "virtualbox" do |vb|
+        vb.gui = false
+        vb.memory = 1536
+        vb.cpus = 1
+
+        mac = format("0242CC0000%02X", router.fetch("index"))
+        vb.customize [
+          "modifyvm", :id, "--nic2", "intnet", "--intnet2", "ospf-trunk",
+          "--nictype2", "82540EM", "--macaddress2", mac, "--cableconnected2", "on"
+        ]
+      end
+    end
+  end
+end

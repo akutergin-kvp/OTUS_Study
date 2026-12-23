@@ -1,0 +1,24 @@
+routers:
+  router1:
+    index: 1
+    router_id: 1.1.1.1
+    vlans:
+      - { id: 110, address: 10.0.10.1/30, network: 10.0.10.0/30 }
+      - { id: 130, address: 10.0.12.1/30, network: 10.0.12.0/30 }
+      - { id: 210, address: 192.168.10.1/24, network: 192.168.10.0/24, passive: true }
+
+  router2:
+    index: 2
+    router_id: 2.2.2.2
+    vlans:
+      - { id: 110, address: 10.0.10.2/30, network: 10.0.10.0/30 }
+      - { id: 120, address: 10.0.11.2/30, network: 10.0.11.0/30 }
+      - { id: 220, address: 192.168.20.1/24, network: 192.168.20.0/24, passive: true }
+
+  router3:
+    index: 3
+    router_id: 3.3.3.3
+    vlans:
+      - { id: 120, address: 10.0.11.1/30, network: 10.0.11.0/30 }
+      - { id: 130, address: 10.0.12.2/30, network: 10.0.12.0/30 }
+      - { id: 230, address: 192.168.30.1/24, network: 192.168.30.0/24, passive: true }

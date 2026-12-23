@@ -1,0 +1,23 @@
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    ospf_trunk:
+      match:
+        macaddress: "02:42:cc:00:00:{{ '%02x' | format(node.index) }}"
+      set-name: labtrunk
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      optional: true
+  vlans:
+{% for vlan in node.vlans %}
+    vlan{{ vlan.id }}:
+      id: {{ vlan.id }}
+      link: ospf_trunk
+      addresses: [{{ vlan.address }}]
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      optional: true
+{% endfor %}

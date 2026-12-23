@@ -1,0 +1,278 @@
+---
+- name: Install FRR and configure VLANs
+  hosts: ospf_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  serial: 1
+  vars_files:
+    - topology.yml
+  vars:
+    node: "{{ routers[inventory_hostname] }}"
+    lab_dns: ["1.1.1.1", "8.8.8.8"]
+  tasks:
+    - name: Wait for SSH and Python
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+        connect_timeout: 30
+        sleep: 10
+
+    - name: Wait for cloud-init
+      ansible.builtin.command: timeout 600 cloud-init status --wait
+      changed_when: false
+      register: cloud
+      failed_when: cloud.rc not in [0, 2]
+
+    - name: Report cloud-init warnings
+      ansible.builtin.debug:
+        var: cloud.stdout
+      when: cloud.rc == 2
+
+    - name: Check Ubuntu repository DNS
+      ansible.builtin.command: timeout 15 getent ahostsv4 {{ item }}
+      loop: &repos [archive.ubuntu.com, security.ubuntu.com]
+      register: dns_test
+      failed_when: false
+      changed_when: false
+
+    - name: Configure lab DNS only if resolution failed
+      when:
+        - lab_dns | length > 0
+        - dns_test.results | selectattr('rc', 'ne', 0) | list | length > 0
+      block:
+        - name: Create resolver directory
+          ansible.builtin.file:
+            path: /etc/systemd/resolved.conf.d
+            state: directory
+            mode: "0755"
+
+        - name: Persist DNS across guest reboots
+          ansible.builtin.copy:
+            dest: /etc/systemd/resolved.conf.d/90-ospf-lab.conf
+            mode: "0644"
+            content: |
+              [Resolve]
+              DNS={{ lab_dns | join(' ') }}
+              Domains=~.
+
+        - name: Restart the resolver
+          ansible.builtin.systemd_service:
+            name: systemd-resolved
+            state: restarted
+
+    - name: Verify DNS before APT
+      ansible.builtin.command: timeout 20 getent ahostsv4 {{ item }}
+      loop: *repos
+      register: dns
+      until: dns.rc == 0
+      retries: 3
+      delay: 5
+      changed_when: false
+
+    - name: Update package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 180
+        update_cache_retries: 2
+      register: apt_result
+      retries: 3
+      delay: 20
+      until: apt_result is succeeded
+
+    - name: Install FRR and network diagnostic tools
+      ansible.builtin.apt:
+        name:
+          - frr
+          - iputils-ping
+          - tcpdump
+          - traceroute
+        state: present
+        lock_timeout: 180
+
+    - name: Configure IPv4 routing settings
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-ospf-lab.conf
+        content: |
+          net.ipv4.ip_forward = 1
+          net.ipv4.conf.all.rp_filter = 2
+          net.ipv4.conf.default.rp_filter = 2
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply the kernel settings
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-ospf-lab.conf
+      changed_when: false
+
+    - name: Inspect current VLAN addresses
+      ansible.builtin.command: ip -4 -o addr show dev vlan{{ item.id }}
+      loop: "{{ node.vlans }}"
+      register: old_vlan
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether VLAN configuration is incomplete
+      ansible.builtin.set_fact:
+        vlan_missing: true
+      loop: "{{ old_vlan.results }}"
+      when: item.rc != 0 or item.item.address not in item.stdout
+
+    - name: Write and validate the VLAN overlay
+      block:
+        - name: Keep the Vagrant NAT configuration intact
+          ansible.builtin.template:
+            src: templates/netplan-vlan.yml.j2
+            dest: /etc/netplan/90-ospf-lab.yaml
+            mode: "0600"
+            backup: true
+          register: vlan_config
+
+        - name: Validate merged Netplan configuration
+          ansible.builtin.command: netplan generate
+          changed_when: false
+      rescue:
+        - name: Restore previous overlay
+          ansible.builtin.copy:
+            src: "{{ vlan_config.backup_file }}"
+            remote_src: true
+            dest: /etc/netplan/90-ospf-lab.yaml
+            mode: "0600"
+          when: vlan_config.backup_file is defined
+
+        - name: Remove invalid new overlay
+          ansible.builtin.file:
+            path: /etc/netplan/90-ospf-lab.yaml
+            state: absent
+          when: vlan_config is changed and vlan_config.backup_file is not defined
+
+        - name: Stop before reboot
+          ansible.builtin.fail:
+            msg: "Check Netplan errors above."
+
+    - name: Apply VLANs with a controlled reboot and SSH reconnection
+      ansible.builtin.reboot:
+        reboot_timeout: 1800
+        connect_timeout: 30
+        post_reboot_delay: 15
+      when: vlan_config.changed or (vlan_missing | default(false))
+
+    - name: Verify VLAN addresses
+      ansible.builtin.command: ip -4 -o addr show dev vlan{{ item.id }}
+      changed_when: false
+      register: vlan_addr
+      until: vlan_addr.rc == 0 and item.address in vlan_addr.stdout
+      retries: 12
+      delay: 5
+      loop: "{{ node.vlans }}"
+
+    - name: Verify DNS after network changes
+      ansible.builtin.command: timeout 20 getent ahostsv4 {{ item }}
+      loop: *repos
+      changed_when: false
+      register: dns_after
+      until: dns_after.rc == 0
+      retries: 3
+      delay: 5
+
+- name: Configure OSPF and wait for adjacencies to form
+  hosts: ospf_nodes
+  become: true
+  tags: [ospf]
+  gather_facts: false
+  any_errors_fatal: true
+  strategy: linear
+  vars_files:
+    - topology.yml
+  vars:
+    node: "{{ routers[inventory_hostname] }}"
+    ospf_profile: baseline
+  tasks:
+    - name: Validate the selected OSPF profile
+      ansible.builtin.assert:
+        that:
+          - ospf_profile in ['baseline', 'asymmetric', 'symmetric']
+
+    - name: Enable the ospfd daemon
+      ansible.builtin.lineinfile:
+        path: /etc/frr/daemons
+        regexp: '^ospfd='
+        line: ospfd=yes
+        backup: true
+      register: ospfd_enabled
+
+    - name: Generate the FRR configuration
+      ansible.builtin.template:
+        src: templates/frr.conf.j2
+        dest: /etc/frr/frr.conf
+        owner: frr
+        group: frr
+        mode: "0640"
+        backup: true
+      register: frr_config
+
+    - name: Enable FRR and apply the updated OSPF profile
+      ansible.builtin.systemd_service:
+        name: frr
+        enabled: true
+        state: "{{ 'restarted' if (ospfd_enabled.changed or frr_config.changed) else 'started' }}"
+
+    - name: Wait for two OSPF neighbors to reach the Full state
+      ansible.builtin.command:
+        argv: [vtysh, -c, "show ip ospf neighbor"]
+      register: ospf_neighbors
+      changed_when: false
+      until: "(ospf_neighbors.stdout | regex_findall('Full/')) | length == 2"
+      retries: 60
+      delay: 3
+
+    - name: Show OSPF neighbors
+      ansible.builtin.debug:
+        var: ospf_neighbors.stdout_lines
+
+    - name: Verify both remote LANs in the FRR OSPF table
+      ansible.builtin.command: vtysh -c "show ip route ospf"
+      register: routes
+      changed_when: false
+      until: routes.rc == 0 and item.value.vlans[2].network in routes.stdout
+      retries: 20
+      delay: 3
+      loop: "{{ routers | dict2items }}"
+      when: item.key != inventory_hostname
+
+    - name: Show OSPF routes
+      ansible.builtin.debug:
+        msg: "{{ routes.results | rejectattr('skipped', 'defined') | map(attribute='stdout_lines') | first }}"
+
+    - name: Verify the selected next hop in both directions
+      vars:
+        paths:
+          router1:
+            src: 192.168.10.1
+            dst: 192.168.20.1
+            hop: "{{ '10.0.10.2 dev vlan110' if ospf_profile == 'baseline' else '10.0.12.2 dev vlan130' }}"
+          router2:
+            src: 192.168.20.1
+            dst: 192.168.10.1
+            hop: "{{ '10.0.11.1 dev vlan120' if ospf_profile == 'symmetric' else '10.0.10.1 dev vlan110' }}"
+      when: inventory_hostname in paths
+      block:
+        - name: Wait for the expected kernel route
+          ansible.builtin.command: ip -4 route get {{ paths[inventory_hostname].dst }} from {{ paths[inventory_hostname].src }}
+          register: route
+          changed_when: false
+          until: route.rc == 0 and paths[inventory_hostname].hop in route.stdout
+          retries: 30
+          delay: 3
+
+        - name: Display the selected path
+          ansible.builtin.debug:
+            var: route.stdout_lines
+
+        - name: Verify source-specific connectivity
+          ansible.builtin.command: ping -n -c 3 -W 4 -I {{ paths[inventory_hostname].src }} {{ paths[inventory_hostname].dst }}
+          changed_when: false
+          register: probe
+          until: probe.rc == 0
+          retries: 4
+          delay: 4

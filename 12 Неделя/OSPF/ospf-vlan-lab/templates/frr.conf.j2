@@ -1,0 +1,23 @@
+frr defaults traditional
+hostname {{ inventory_hostname }}
+log syslog informational
+service integrated-vtysh-config
+!
+{% for vlan in node.vlans %}
+{% set expensive = vlan.id == 110 and ((inventory_hostname == 'router1' and ospf_profile in ['asymmetric', 'symmetric']) or (inventory_hostname == 'router2' and ospf_profile == 'symmetric')) %}
+interface vlan{{ vlan.id }}
+ ip ospf cost {{ 1000 if expensive else 100 }}
+{% if not (vlan.passive | default(false)) %}
+ ip ospf network point-to-point
+{% endif %}
+!
+{% endfor %}
+router ospf
+ ospf router-id {{ node.router_id }}
+{% for vlan in node.vlans %}
+ network {{ vlan.network }} area 0.0.0.0
+{% if vlan.passive | default(false) %}
+ passive-interface vlan{{ vlan.id }}
+{% endif %}
+{% endfor %}
+!
