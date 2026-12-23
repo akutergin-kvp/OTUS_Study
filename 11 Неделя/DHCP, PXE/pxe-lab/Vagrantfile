@@ -1,0 +1,20 @@
+Vagrant.configure("2") do |config|
+  config.vm.boot_timeout = 600
+  config.vm.define "pxeserver" do |server|
+    server.vm.box = "ubuntu/jammy64"
+    server.vm.hostname = "pxeserver"
+    server.vm.synced_folder ".", "/vagrant", disabled: true
+    server.vm.network "private_network",
+      ip: "10.0.0.20", netmask: "255.255.255.0",
+      virtualbox__intnet: "pxenet"
+
+    server.vm.provider "virtualbox" do |vb|
+      vb.memory = 1624
+      vb.cpus = 1
+    end
+
+    server.vm.provision "ansible" do |ansible|
+      ansible.playbook = "site.yml"
+    end
+  end
+end

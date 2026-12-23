@@ -1,0 +1,192 @@
+---
+- name: Deploy the Ubuntu PXE server
+  hosts: all
+  become: true
+  vars:
+    ubuntu_release: "24.04.4"
+    release_base: https://releases.ubuntu.com/24.04
+    iso_name: "ubuntu-{{ ubuntu_release }}-live-server-amd64.iso"
+    netboot_name: "ubuntu-{{ ubuntu_release }}-netboot-amd64.tar.gz"
+    tftp_unpack: "/srv/pxe/tftp/{{ ubuntu_release }}"
+    tftp_root: "{{ tftp_unpack }}/amd64"
+    pxe_password_hash: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/.lab-secrets/identity.hash') | trim }}"
+    clients:
+      - mode: bios
+        hostname: pxeclient-bios
+        mac: "08:00:27:24:04:01"
+      - mode: uefi
+        hostname: pxeclient-uefi
+        mac: "08:00:27:24:04:02"
+
+  tasks:
+    - name: Validate the client account password hash
+      ansible.builtin.assert:
+        that:
+          - pxe_password_hash is match('^[$]6[$]')
+      no_log: true
+
+    - name: Find the PXE network interface
+      ansible.builtin.command: ip -j -4 addr show to 10.0.0.20/32
+      register: pxe_addresses
+      changed_when: false
+
+    - name: Verify that exactly one interface has the PXE address
+      ansible.builtin.assert:
+        that:
+          - (pxe_addresses.stdout | from_json | length) == 1
+
+    - name: Store the PXE interface name
+      ansible.builtin.set_fact:
+        pxe_interface: "{{ (pxe_addresses.stdout | from_json | first).ifname }}"
+
+    - name: Install DHCP, TFTP, and HTTP services without starting them
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - dnsmasq
+          - nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        policy_rc_d: 101
+
+    - name: Create directories for boot files, images, and seed data
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ tftp_unpack }}"
+        - /srv/pxe/http/images
+        - /srv/pxe/http/seed/bios
+        - /srv/pxe/http/seed/uefi
+
+    - name: Download the ISO and verify its SHA-256 checksum
+      ansible.builtin.get_url:
+        url: "{{ release_base }}/{{ iso_name }}"
+        dest: "/srv/pxe/http/images/{{ iso_name }}"
+        checksum: "sha256:{{ release_base }}/SHA256SUMS"
+        mode: "0644"
+        timeout: 120
+
+    - name: Download the netboot archive for the same Ubuntu release
+      ansible.builtin.get_url:
+        url: "{{ release_base }}/{{ netboot_name }}"
+        dest: "/srv/pxe/tftp/{{ netboot_name }}"
+        mode: "0644"
+        timeout: 120
+
+    - name: Extract the boot files
+      ansible.builtin.unarchive:
+        src: "/srv/pxe/tftp/{{ netboot_name }}"
+        dest: "{{ tftp_unpack }}"
+        remote_src: true
+        creates: "{{ tftp_root }}/pxelinux.0"
+
+    - name: Verify that the BIOS and UEFI boot files exist and are nonempty
+      ansible.builtin.command: "test -s {{ tftp_root }}/{{ item }}"
+      changed_when: false
+      loop:
+        - pxelinux.0
+        - ldlinux.c32
+        - bootx64.efi
+        - grubx64.efi
+        - linux
+        - initrd
+
+    - name: Install the BIOS and UEFI boot menus
+      ansible.builtin.template:
+        src: "templates/{{ item.src }}"
+        dest: "{{ tftp_root }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - { src: pxelinux-default.j2, dest: pxelinux.cfg/default }
+        - { src: grub.cfg.j2, dest: grub/grub.cfg }
+
+    - name: Install the user-data files
+      ansible.builtin.template:
+        src: templates/user-data.j2
+        dest: "/srv/pxe/http/seed/{{ item.mode }}/user-data"
+        owner: root
+        group: root
+        mode: "0644"
+      no_log: true
+      diff: false
+      loop: "{{ clients }}"
+
+    - name: Create meta-data files for both clients
+      ansible.builtin.copy:
+        dest: "/srv/pxe/http/seed/{{ item.mode }}/meta-data"
+        content: |
+          instance-id: {{ item.hostname }}
+          local-hostname: {{ item.hostname }}
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ clients }}"
+
+    - name: Configure DHCP and TFTP
+      ansible.builtin.template:
+        src: templates/dnsmasq-pxe.conf.j2
+        dest: /etc/dnsmasq.d/pxe.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart dnsmasq
+
+    - name: Install the nginx site configuration for PXE
+      ansible.builtin.copy:
+        src: files/nginx-pxe.conf
+        dest: /etc/nginx/sites-available/pxe
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart nginx
+
+    - name: Remove the default nginx site symlink on the lab VM
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart nginx
+
+    - name: Enable the PXE site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/pxe
+        path: /etc/nginx/sites-enabled/pxe
+        state: link
+      notify: Restart nginx
+
+    - name: Validate the dnsmasq configuration
+      ansible.builtin.command: /usr/sbin/dnsmasq --test
+      changed_when: false
+
+    - name: Validate the nginx configuration
+      ansible.builtin.command: /usr/sbin/nginx -t
+      changed_when: false
+
+    - name: Apply the service configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Start the services and enable them at boot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - dnsmasq
+        - nginx
+
+  handlers:
+    - name: Restart dnsmasq
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        state: restarted
+
+    - name: Restart nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: restarted

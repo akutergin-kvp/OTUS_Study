@@ -1,0 +1,8 @@
+DEFAULT install
+PROMPT 0
+TIMEOUT 10
+
+LABEL install
+  KERNEL linux
+  INITRD initrd
+  APPEND ip=dhcp iso-url=http://10.0.0.20/images/{{ iso_name }} autoinstall ds=nocloud-net;s=http://10.0.0.20/seed/bios/ ---

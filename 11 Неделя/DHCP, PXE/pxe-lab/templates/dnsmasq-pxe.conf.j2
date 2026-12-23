@@ -1,0 +1,20 @@
+port=0
+interface={{ pxe_interface }}
+bind-interfaces
+
+dhcp-authoritative
+log-dhcp
+dhcp-range=10.0.0.100,10.0.0.120,255.255.255.0,12h
+dhcp-option=option:router,10.0.0.20
+dhcp-option=option:dns-server
+dhcp-host=08:00:27:24:04:01,10.0.0.101
+dhcp-host=08:00:27:24:04:02,10.0.0.102
+
+enable-tftp
+tftp-root={{ tftp_root }}
+
+dhcp-match=set:bios,option:client-arch,0
+dhcp-match=set:uefi64,option:client-arch,7
+dhcp-match=set:uefi64,option:client-arch,9
+dhcp-boot=tag:bios,pxelinux.0,pxeserver,10.0.0.20
+dhcp-boot=tag:uefi64,bootx64.efi,pxeserver,10.0.0.20

@@ -1,0 +1,38 @@
+#cloud-config
+autoinstall:
+  version: 1
+  identity:
+    hostname: "{{ item.hostname }}"
+    username: otus
+    password: "{{ pxe_password_hash }}"
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  refresh-installer:
+    update: false
+  network:
+    version: 2
+    ethernets:
+      pxe:
+        match:
+          macaddress: "{{ item.mac }}"
+        dhcp4: true
+        dhcp6: false
+  apt:
+    preserve_sources_list: false
+    mirror-selection:
+      primary:
+        - arches: [amd64]
+          uri: http://10.0.0.20/ubuntu
+    security:
+      - arches: [amd64]
+        uri: http://10.0.0.20/ubuntu
+    fallback: abort
+    geoip: false
+  storage:
+    layout:
+      name: direct
+  ssh:
+    install-server: false
+  updates: security
+  shutdown: poweroff
