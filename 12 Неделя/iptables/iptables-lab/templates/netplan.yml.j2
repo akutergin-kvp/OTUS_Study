@@ -1,0 +1,44 @@
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    vagrant_nat:
+      match:
+        macaddress: "{{ nat_mac }}"
+      dhcp4: true
+      dhcp6: false
+      accept-ra: false
+      dhcp4-overrides:
+        use-dns: false
+{% if inventory_hostname != 'inetRouter' %}
+        use-routes: false
+{% else %}
+      nameservers:
+        addresses: {{ lab_dns | to_json }}
+{% endif %}
+{% for link in machine.links %}
+{% set return_edge = inventory_hostname == 'centralRouter' and link.name == 'torouter2' and (preserve_client_ip | bool) %}
+    {{ link.name }}:
+      match:
+        macaddress: "02:42:bb:00:{{ '%02x' | format(machine.id) }}:{{ '%02x' | format(loop.index + 1) }}"
+      set-name: {{ link.name }}
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      addresses: [{{ link.address }}]
+{% if link.routes is defined or return_edge %}
+      routes:
+{% for route in link.routes | default([]) %}
+        - to: {{ route.to }}
+          via: {{ route.via }}
+{% endfor %}
+{% if return_edge %}
+        - to: 192.168.56.0/24
+          via: 192.168.255.6
+{% endif %}
+{% endif %}
+{% if (link.routes | default([]) | selectattr('to', 'equalto', 'default') | list | length) > 0 %}
+      nameservers:
+        addresses: {{ lab_dns | to_json }}
+{% endif %}
+{% endfor %}

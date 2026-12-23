@@ -1,0 +1,49 @@
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+:LAB_KNOCK - [0:0]
+:LAB_STEP2 - [0:0]
+:LAB_STEP3 - [0:0]
+:LAB_RESET - [0:0]
+:LAB_DONE - [0:0]
+
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A INPUT -i {{ ansible_facts.default_ipv4.interface }} -p tcp --dport 22 -j ACCEPT
+-A INPUT -i tocentral -s 192.168.255.2/32 -p tcp --syn -m multiport --dports 41001,41002,41003 -j LAB_KNOCK
+-A INPUT -i tocentral -s 192.168.255.2/32 -p tcp --dport 22 -m recent --name LAB_SSH --rcheck --seconds 30 --rsource -j ACCEPT
+-A INPUT -p tcp --dport 22 -j DROP
+
+-A LAB_KNOCK -m recent --name LAB_K2 --rcheck --seconds 8 --rsource -j LAB_STEP3
+-A LAB_KNOCK -m recent --name LAB_K1 --rcheck --seconds 8 --rsource -j LAB_STEP2
+-A LAB_KNOCK -j LAB_RESET
+
+-A LAB_STEP2 -p tcp --dport 41002 -m recent --name LAB_K2 --set --rsource -j DROP
+-A LAB_STEP2 -j LAB_RESET
+
+-A LAB_STEP3 -p tcp --dport 41003 -m recent --name LAB_SSH --set --rsource -j LAB_DONE
+-A LAB_STEP3 -j LAB_RESET
+
+-A LAB_RESET -m recent --name LAB_K1 --remove --rsource
+-A LAB_RESET -m recent --name LAB_K2 --remove --rsource
+-A LAB_RESET -p tcp --dport 41001 -m recent --name LAB_K1 --set --rsource -j DROP
+-A LAB_RESET -j DROP
+
+-A LAB_DONE -m recent --name LAB_K1 --remove --rsource
+-A LAB_DONE -m recent --name LAB_K2 --remove --rsource
+-A LAB_DONE -j DROP
+
+-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A FORWARD -i tocentral -o {{ ansible_facts.default_ipv4.interface }} -m conntrack --ctstate NEW -j ACCEPT
+COMMIT
+
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A POSTROUTING -o {{ ansible_facts.default_ipv4.interface }} -s 192.168.10.0/24 -j MASQUERADE
+-A POSTROUTING -o {{ ansible_facts.default_ipv4.interface }} -s 192.168.255.0/30 -j MASQUERADE
+-A POSTROUTING -o {{ ansible_facts.default_ipv4.interface }} -s 192.168.255.4/30 -j MASQUERADE
+COMMIT

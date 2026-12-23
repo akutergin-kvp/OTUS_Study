@@ -1,0 +1,98 @@
+require "yaml"
+
+machines = YAML.safe_load(
+  File.read(File.join(__dir__, "topology.yml"))
+).fetch("machines")
+
+Vagrant.configure("2") do |config|
+
+  # Base operating system
+  config.vm.box = "ubuntu/jammy64"
+
+  # Disable automatic box update checks
+  config.vm.box_check_update = false
+
+  # Disable shared folders
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  # Boot timeout: 30 minutes
+  config.vm.boot_timeout = 1800
+
+  # Configure SSH port forwarding
+  config.vm.network "forwarded_port",
+    guest: 22,
+    host: 2222,
+    id: "ssh",
+    host_ip: "127.0.0.1",
+    auto_correct: true
+
+  machines.each do |name, machine|
+
+    config.vm.define name do |box|
+
+      # Set hostname
+      box.vm.hostname = name.downcase
+
+      # Configure Host-Only network
+      if machine.fetch("links").first["host_only"]
+        box.vm.network "private_network",
+          ip: "192.168.56.20",
+          netmask: "255.255.255.0",
+          auto_config: false
+      end
+
+      box.vm.provider "virtualbox" do |vb|
+
+        # Hardware resources
+        vb.memory = 1536
+        vb.cpus = 1
+
+        # Headless mode
+        vb.gui = false
+
+        # Virtualization settings
+        vb.customize [
+          "modifyvm", :id,
+          "--paravirt-provider=none",
+          "--ioapic=on",
+          "--nested-paging=on"
+        ]
+
+        # Configure network adapters
+        # Adapter 1 is reserved for NAT and SSH
+        machine.fetch("links").each_with_index do |link, index|
+
+          adapter = index + 2
+
+          # Generate a unique MAC address
+          mac = format(
+            "0242BB00%02X%02X",
+            machine.fetch("id"),
+            adapter
+          )
+
+          if link["host_only"]
+
+            # Configure MAC address for Host-Only adapter
+            vb.customize [
+              "modifyvm", :id,
+              "--macaddress#{adapter}", mac
+            ]
+
+          else
+
+            # Configure Internal Network adapter
+            vb.customize [
+              "modifyvm", :id,
+              "--nic#{adapter}", "intnet",
+              "--intnet#{adapter}", link.fetch("segment"),
+              "--macaddress#{adapter}", mac,
+              "--cableconnected#{adapter}", "on"
+            ]
+
+          end
+        end
+      end
+    end
+  end
+end

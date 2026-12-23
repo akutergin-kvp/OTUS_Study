@@ -1,0 +1,47 @@
+machines:
+  inetRouter:
+    id: 1
+    links:
+      - name: tocentral
+        segment: knock-transit
+        address: 192.168.255.1/30
+        routes:
+          - { to: 192.168.10.0/24, via: 192.168.255.2 }
+          - { to: 192.168.255.4/30, via: 192.168.255.2 }
+
+  centralRouter:
+    id: 2
+    links:
+      - name: toinet
+        segment: knock-transit
+        address: 192.168.255.2/30
+        routes:
+          - { to: default, via: 192.168.255.1 }
+      - name: torouter2
+        segment: web-transit
+        address: 192.168.255.5/30
+      - name: centralnet
+        segment: central-web
+        address: 192.168.10.1/24
+
+  inetRouter2:
+    id: 3
+    links:
+      - name: edge0
+        host_only: true
+        address: 192.168.56.20/24
+      - name: tocentral
+        segment: web-transit
+        address: 192.168.255.6/30
+        routes:
+          - { to: default, via: 192.168.255.5 }
+          - { to: 192.168.10.0/24, via: 192.168.255.5 }
+
+  centralServer:
+    id: 4
+    links:
+      - name: centralnet
+        segment: central-web
+        address: 192.168.10.10/24
+        routes:
+          - { to: default, via: 192.168.10.1 }

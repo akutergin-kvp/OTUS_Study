@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target=192.168.255.1
+sudo -v
+
+for port in 41001 41002 41003; do
+    sudo nping --tcp --flags syn --count 1 --delay 200ms \
+        --source-ip 192.168.255.2 --dest-port "$port" "$target" >/dev/null
+done
+
+exec ssh -i "$HOME/.ssh/knock_lab" -o IdentitiesOnly=yes \
+    -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$HOME/.ssh/knock_lab_known_hosts" \
+    -o ConnectTimeout=3 "knocklab@$target" "$@"

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+umask 077
+
+config=/var/lib/iptables-lab/netplan.yml
+active=/etc/netplan/90-iptables-lab.yaml
+old_files=(/etc/netplan/*.yaml)
+
+if (( ${#old_files[@]} == 1 )) && cmp -s "$config" "$active"; then
+    exit 0
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+install -D -m 0600 "$config" "$stage/etc/netplan/90-iptables-lab.yaml"
+netplan generate --root-dir "$stage"
+
+backup=$(mktemp -d /var/backups/iptables-lab-netplan.XXXXXXXX)
+for old in "${old_files[@]}"; do
+    cp -a -- "$old" "$backup/"
+done
+
+if (( ${#old_files[@]} > 0 )); then
+    rm -- "${old_files[@]}"
+fi
+
+if ! install -m 0600 "$config" "$active" || ! netplan generate; then
+    rm -f -- "$active"
+    for old in "$backup"/*.yaml; do
+        cp -a -- "$old" /etc/netplan/
+    done
+    netplan generate || true
+    exit 1
+fi
+
+printf 'NETPLAN_CHANGED backup=%s\n' "$backup"

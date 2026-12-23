@@ -1,0 +1,19 @@
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i edge0 -p tcp --dport 22 -j DROP
+-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A FORWARD -i edge0 -o tocentral -s 192.168.56.0/24 -d 192.168.10.10/32 -p tcp --dport 80 -m conntrack --ctstate DNAT -j ACCEPT
+COMMIT
+
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -i edge0 -s 192.168.56.0/24 -d 192.168.56.20/32 -p tcp --dport 8080 -j DNAT --to-destination 192.168.10.10:80
+{% if not (preserve_client_ip | bool) %}
+-A POSTROUTING -o tocentral -s 192.168.56.0/24 -d 192.168.10.10/32 -p tcp --dport 80 -m conntrack --ctstate DNAT -j MASQUERADE
+{% endif %}
+COMMIT

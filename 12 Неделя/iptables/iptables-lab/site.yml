@@ -1,0 +1,507 @@
+---
+- name: Install packages and configure the lab network
+  hosts: routers:servers
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+
+  vars_files:
+    - topology.yml
+
+  vars:
+    machine: "{{ machines[inventory_hostname] }}"
+    preserve_client_ip: false
+    lab_dns: ["1.1.1.1", "8.8.8.8"]
+    ansible_ssh_timeout: 120
+
+  pre_tasks:
+    - name: Verify privilege escalation
+      ansible.builtin.command: id -u
+      register: root_check
+      changed_when: false
+      failed_when: root_check.stdout != "0"
+
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: timeout 600 cloud-init status --wait
+      register: cloud_init_status
+      changed_when: false
+      failed_when: cloud_init_status.rc not in [0, 2]
+
+    - name: Report recoverable cloud-init errors
+      ansible.builtin.debug:
+        var: cloud_init_status.stdout
+      when: cloud_init_status.rc == 2
+
+    - name: Identify persistent networkd failures on initial deployment
+      ansible.builtin.shell: |
+        export LC_ALL=C
+        networkctl list --no-legend --no-pager | awk '$NF == "failed" {print $2}'
+      changed_when: false
+      register: failed_links
+
+    - name: Check for a previously deployed lab
+      ansible.builtin.stat:
+        path: /etc/netplan/90-iptables-lab.yaml
+      register: deployed
+
+    - name: Retry initial boot once on affected guests only
+      ansible.builtin.reboot:
+        reboot_timeout: 1800
+        connect_timeout: 30
+        post_reboot_delay: 30
+      when:
+        - failed_links.stdout | length > 0
+        - not deployed.stat.exists
+        - allow_boot_retry | default(true) | bool
+
+    - name: Refresh facts after recovery
+      ansible.builtin.setup:
+      when: failed_links.stdout | length > 0
+
+    - name: Check for failed networkd links
+      ansible.builtin.shell: |
+        export LC_ALL=C
+        links=$(networkctl list --no-legend --no-pager) || exit 1
+        echo "$links"
+        if echo "$links" | awk '$NF == "failed" {bad=1} END {exit !bad}'; then
+          journalctl -b -u systemd-networkd -u systemd-udevd -n 25 --no-pager -l
+          exit 2
+        fi
+      changed_when: false
+      register: link_check
+      retries: 3
+      delay: 10
+      until: link_check.rc == 0
+
+    - name: Test DNS before installing packages
+      ansible.builtin.command: timeout 15 getent ahostsv4 {{ item }}
+      loop: &repositories
+        - archive.ubuntu.com
+        - security.ubuntu.com
+      register: initial_dns
+      changed_when: false
+      failed_when: false
+
+    - name: Bootstrap DNS when DHCP resolution fails
+      when: initial_dns.results | selectattr('rc', 'ne', 0) | list | length > 0
+      block:
+        - name: Create runtime resolver configuration directory
+          ansible.builtin.file:
+            path: /run/systemd/resolved.conf.d
+            state: directory
+            mode: "0755"
+
+        - name: Configure temporary lab DNS until reboot
+          ansible.builtin.copy:
+            dest: /run/systemd/resolved.conf.d/99-iptables-lab.conf
+            mode: "0644"
+            content: |
+              [Resolve]
+              DNS={{ lab_dns | join(' ') }}
+              Domains=~.
+
+        - name: Restart the resolver only
+          ansible.builtin.systemd_service:
+            name: systemd-resolved
+            state: restarted
+
+    - name: Require working DNS before APT
+      ansible.builtin.command: timeout 15 getent ahostsv4 {{ item }}
+      loop: *repositories
+      register: dns_probe
+      changed_when: false
+      retries: 2
+      delay: 5
+      until: dns_probe.rc == 0
+
+  tasks:
+    - name: Wait for APT and report lock owners
+      ansible.builtin.shell: |
+        locks=$(lslocks -rn -o PID,COMMAND,PATH) || exit 1
+        echo "$locks" | grep -E '/var/(lib/apt/lists|lib/dpkg|cache/apt/archives)/lock(-frontend)?$' && exit 1
+        exit 0
+      register: lock_check
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: lock_check.rc == 0
+
+    - name: Update the APT package cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 120
+        update_cache_retries: 2
+        update_cache_retry_max_delay: 10
+      register: apt_cache_update
+      retries: 2
+      delay: 15
+      until: apt_cache_update is succeeded
+
+    - name: Display APT cache update results
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Cache updated: {{ apt_cache_update.cache_updated | default(false) }}"
+          - "Changed: {{ apt_cache_update.changed }}"
+
+    - name: Install common packages
+      ansible.builtin.apt:
+        name:
+          - curl
+          - iptables
+          - iputils-ping
+          - traceroute
+        state: present
+        update_cache: false
+        lock_timeout: 120
+      register: common_packages
+      retries: 2
+      delay: 15
+      until: common_packages is succeeded
+
+    - name: Display common package installation results
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Changed: {{ common_packages.changed }}"
+          - "Attempts: {{ common_packages.attempts | default(1) }}"
+
+    - name: Install port knocking tools on centralRouter
+      ansible.builtin.apt:
+        name:
+          - nmap
+          - netcat-openbsd
+        state: present
+        update_cache: false
+        lock_timeout: 120
+      register: knocking_packages
+      retries: 2
+      delay: 15
+      until: knocking_packages is succeeded
+      when: inventory_hostname == 'centralRouter'
+
+    - name: Install nginx on centralServer
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: false
+        lock_timeout: 120
+      register: nginx_package
+      retries: 2
+      delay: 15
+      until: nginx_package is succeeded
+      when: inventory_hostname == 'centralServer'
+
+    - name: Create the network lab directory
+      ansible.builtin.file:
+        path: /var/lib/iptables-lab
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Check whether the NAT adapter MAC address is saved
+      ansible.builtin.stat:
+        path: /var/lib/iptables-lab/nat-mac
+      register: nat_mac_state
+
+    - name: Save the original NAT adapter MAC address
+      ansible.builtin.copy:
+        dest: /var/lib/iptables-lab/nat-mac
+        content: "{{ ansible_facts.default_ipv4.macaddress }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: not nat_mac_state.stat.exists
+
+    - name: Read the saved MAC address
+      ansible.builtin.slurp:
+        src: /var/lib/iptables-lab/nat-mac
+      register: nat_mac_file
+
+    - name: Set the MAC address for the template
+      ansible.builtin.set_fact:
+        nat_mac: "{{ nat_mac_file.content | b64decode | trim | lower }}"
+
+    - name: Display the saved NAT adapter MAC address
+      ansible.builtin.debug:
+        msg: "NAT adapter MAC address: {{ nat_mac }}"
+
+    - name: Install the sysctl configuration on the routers
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-iptables-lab.conf
+        content: "net.ipv4.ip_forward = 1\n"
+        owner: root
+        group: root
+        mode: "0644"
+      when: "'routers' in group_names"
+
+    - name: Enable IPv4 forwarding
+      ansible.builtin.command:
+        cmd: sysctl -p /etc/sysctl.d/90-iptables-lab.conf
+      changed_when: false
+      when: "'routers' in group_names"
+
+    - name: Verify IPv4 forwarding
+      ansible.builtin.command:
+        cmd: sysctl -n net.ipv4.ip_forward
+      register: ipv4_forwarding
+      changed_when: false
+      failed_when: ipv4_forwarding.stdout != "1"
+      when: "'routers' in group_names"
+
+    - name: Install firewall rules on both gateways
+      when: "'firewalls' in group_names"
+      block:
+        - name: Validate and save the IPv4 firewall rules
+          ansible.builtin.template:
+            src: "templates/{{ inventory_hostname }}.v4.j2"
+            dest: /etc/iptables-lab.v4
+            owner: root
+            group: root
+            mode: "0600"
+            validate: /usr/sbin/iptables-restore --test %s
+          register: firewall_rules
+
+        - name: Install the systemd unit that restores firewall rules
+          ansible.builtin.copy:
+            src: files/iptables-lab.service
+            dest: /etc/systemd/system/iptables-lab.service
+            owner: root
+            group: root
+            mode: "0644"
+          register: firewall_unit
+
+        - name: Apply the firewall rules and enable them at boot
+          ansible.builtin.systemd_service:
+            name: iptables-lab.service
+            daemon_reload: true
+            enabled: true
+            state: >-
+              {{ 'restarted' if
+              (firewall_rules.changed or firewall_unit.changed)
+              else 'started' }}
+
+    - name: Create the cloud-init configuration directory
+      ansible.builtin.file:
+        path: /etc/cloud/cloud.cfg.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Disable cloud-init network configuration generation
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-iptables-lab.cfg
+        content: "network: {config: disabled}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Generate the Netplan configuration
+      ansible.builtin.template:
+        src: templates/netplan.yml.j2
+        dest: /var/lib/iptables-lab/netplan.yml
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Install the validated Netplan configuration
+      ansible.builtin.script: files/install-lab-netplan
+      register: netplan_install
+      changed_when: "'NETPLAN_CHANGED' in netplan_install.stdout"
+
+    - name: Reboot the VM when the network configuration changes
+      ansible.builtin.reboot:
+        reboot_timeout: 1800
+        connect_timeout: 30
+        post_reboot_delay: 30
+        test_command: whoami
+      when: netplan_install.changed
+
+    - name: Wait for SSH connectivity after reboot
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+        connect_timeout: 30
+        sleep: 10
+      when: netplan_install.changed
+
+    - name: Refresh system facts after network configuration
+      ansible.builtin.setup:
+
+    - name: Verify connectivity after network configuration
+      ansible.builtin.ping:
+
+    - name: Get network interfaces after configuration
+      ansible.builtin.command: ip -br address
+      register: configured_interfaces
+      changed_when: false
+
+    - name: Display configured network interfaces
+      ansible.builtin.debug:
+        var: configured_interfaces.stdout_lines
+
+    - name: Get routing table after configuration
+      ansible.builtin.command: ip route
+      register: configured_routes
+      changed_when: false
+
+    - name: Display routing table after configuration
+      ansible.builtin.debug:
+        var: configured_routes.stdout_lines
+
+    - name: Verify configured addresses on lab links
+      ansible.builtin.command: ip -4 -o addr show dev {{ item.name }}
+      loop: "{{ machine.links }}"
+      register: address_check
+      changed_when: false
+      failed_when: address_check.rc != 0 or item.address not in address_check.stdout
+
+    - name: Verify DNS after network changes
+      ansible.builtin.command: timeout 15 getent ahostsv4 {{ item }}
+      loop: *repositories
+      changed_when: false
+      register: final_dns
+      retries: 4
+      delay: 10
+      until: final_dns.rc == 0
+
+
+- name: Deploy the nginx web page
+  hosts: centralServer
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_ssh_timeout: 120
+
+  tasks:
+    - name: Install the page in the nginx document root on Ubuntu
+      ansible.builtin.copy:
+        src: files/index.html
+        dest: /var/www/html/index.html
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Start and enable nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Verify nginx availability
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        method: GET
+        status_code: 200
+        use_proxy: false
+      register: nginx_check
+      retries: 5
+      delay: 5
+      until: nginx_check is succeeded
+      changed_when: false
+
+    - name: Display nginx verification results
+      ansible.builtin.debug:
+        msg: "Nginx is available. HTTP status: {{ nginx_check.status }}"
+
+- name: Generate the SSH key for the port knocking client
+  hosts: centralRouter
+  become: false
+  gather_facts: false
+
+  vars:
+    ansible_ssh_timeout: 120
+
+  tasks:
+    - name: Ensure the SSH directory exists for the vagrant user
+      ansible.builtin.file:
+        path: /home/vagrant/.ssh
+        state: directory
+        owner: vagrant
+        group: vagrant
+        mode: "0700"
+
+    - name: Generate the SSH key pair as the vagrant user
+      ansible.builtin.command:
+        argv:
+          - ssh-keygen
+          - -q
+          - -t
+          - ed25519
+          - -N
+          - ""
+          - -f
+          - /home/vagrant/.ssh/knock_lab
+        creates: /home/vagrant/.ssh/knock_lab
+
+    - name: Read only the public key
+      ansible.builtin.slurp:
+        src: /home/vagrant/.ssh/knock_lab.pub
+      register: knock_client_key
+
+- name: Allow SSH key authentication on inetRouter
+  hosts: inetRouter
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_ssh_timeout: 120
+
+  tasks:
+    - name: Create a user without sudo privileges
+      ansible.builtin.user:
+        name: knocklab
+        shell: /bin/bash
+        create_home: true
+
+    - name: Create the SSH key directory
+      ansible.builtin.file:
+        path: /home/knocklab/.ssh
+        owner: knocklab
+        group: knocklab
+        state: directory
+        mode: "0700"
+
+    - name: Allow the SSH key only from centralRouter
+      ansible.builtin.copy:
+        dest: /home/knocklab/.ssh/authorized_keys
+        content: |
+          from="192.168.255.2",no-agent-forwarding,no-port-forwarding,no-X11-forwarding {{ hostvars['centralRouter'].knock_client_key.content | b64decode | trim }}
+        owner: knocklab
+        group: knocklab
+        mode: "0600"
+
+    - name: Read the SSH server's public host key
+      ansible.builtin.slurp:
+        src: /etc/ssh/ssh_host_ed25519_key.pub
+      register: knock_server_key
+
+- name: Install the port knocking client script
+  hosts: centralRouter
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_ssh_timeout: 120
+
+  tasks:
+    - name: Pin the server's SSH host key
+      ansible.builtin.copy:
+        dest: /home/vagrant/.ssh/knock_lab_known_hosts
+        content: |
+          192.168.255.1 {{ (hostvars['inetRouter'].knock_server_key.content | b64decode).split()[:2] | join(' ') }}
+        owner: vagrant
+        group: vagrant
+        mode: "0600"
+
+    - name: Install the port knocking script
+      ansible.builtin.copy:
+        src: files/knock-ssh
+        dest: /usr/local/bin/knock-ssh
+        owner: root
+        group: root
+        mode: "0755"
+        validate: /bin/bash -n %s
