@@ -1,0 +1,38 @@
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    vagrant_nat:
+      match:
+        macaddress: "{{ nat_mac }}"
+      dhcp4: true
+      dhcp6: false
+      accept-ra: false
+      dhcp4-overrides:
+        use-dns: false
+{% if inventory_hostname != 'inetRouter' %}
+        use-routes: false
+{% else %}
+      nameservers:
+        addresses: {{ lab_dns | to_json }}
+{% endif %}
+{% for link in machine.links %}
+    lab{{ loop.index + 1 }}:
+      match:
+        macaddress: "02:42:aa:00:{{ '%02x' | format(machine.id) }}:{{ '%02x' | format(loop.index + 1) }}"
+      dhcp4: false
+      dhcp6: false
+      accept-ra: false
+      addresses: {{ link.addresses | to_json }}
+{% if link.routes is defined %}
+      routes:
+{% for route in link.routes %}
+        - to: {{ route.to }}
+          via: {{ route.via }}
+{% endfor %}
+{% if (link.routes | selectattr('to', 'equalto', 'default') | list | length) > 0 %}
+      nameservers:
+        addresses: {{ lab_dns | to_json }}
+{% endif %}
+{% endif %}
+{% endfor %}

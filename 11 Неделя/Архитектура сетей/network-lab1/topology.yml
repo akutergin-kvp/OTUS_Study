@@ -1,0 +1,99 @@
+machines:
+  inetRouter:
+    id: 1
+    links:
+      - segment: router-net
+        addresses: [192.168.255.1/30]
+        routes:
+          - to: 192.168.0.0/28
+            via: 192.168.255.2
+          - to: 192.168.0.32/28
+            via: 192.168.255.2
+          - to: 192.168.0.64/26
+            via: 192.168.255.2
+          - to: 192.168.1.0/24
+            via: 192.168.255.2
+          - to: 192.168.2.0/24
+            via: 192.168.255.2
+          - to: 192.168.255.4/30
+            via: 192.168.255.2
+          - to: 192.168.255.8/30
+            via: 192.168.255.2
+  centralRouter:
+    id: 2
+    links:
+      - segment: router-net
+        addresses: [192.168.255.2/30]
+        routes:
+          - to: default
+            via: 192.168.255.1
+      - segment: dir-net
+        addresses: [192.168.0.1/28]
+      - segment: hw-net
+        addresses: [192.168.0.33/28]
+      - segment: mgt-net
+        addresses: [192.168.0.65/26]
+      - segment: office1-central
+        addresses: [192.168.255.9/30]
+        routes:
+          - to: 192.168.2.0/24
+            via: 192.168.255.10
+      - segment: office2-central
+        addresses: [192.168.255.5/30]
+        routes:
+          - to: 192.168.1.0/24
+            via: 192.168.255.6
+  office1Router:
+    id: 3
+    links:
+      - segment: office1-central
+        addresses: [192.168.255.10/30]
+        routes:
+          - to: default
+            via: 192.168.255.9
+      - segment: dev1-net
+        addresses: [192.168.2.1/26]
+      - segment: test1-net
+        addresses: [192.168.2.65/26]
+      - segment: managers-net
+        addresses: [192.168.2.129/26]
+      - segment: office1-net
+        addresses: [192.168.2.193/26]
+  office2Router:
+    id: 4
+    links:
+      - segment: office2-central
+        addresses: [192.168.255.6/30]
+        routes:
+          - to: default
+            via: 192.168.255.5
+      - segment: dev2-net
+        addresses: [192.168.1.1/25]
+      - segment: test2-net
+        addresses: [192.168.1.129/26]
+      - segment: office2-net
+        addresses: [192.168.1.193/26]
+  centralServer:
+    id: 5
+    links:
+      - segment: dir-net
+        addresses: [192.168.0.2/28]
+        routes:
+          - to: default
+            via: 192.168.0.1
+  office1Server:
+    id: 6
+    links:
+      - segment: managers-net
+        addresses: [192.168.2.130/26]
+        routes:
+          - to: default
+            via: 192.168.2.129
+  office2Server:
+    id: 7
+    links:
+      - segment: dev2-net
+        addresses: [192.168.1.2/25]
+        routes:
+          - to: default
+            via: 192.168.1.1

@@ -1,0 +1,15 @@
+[Unit]
+Description=IPv4 masquerade for the Vagrant network lab
+Wants=network-online.target
+After=network-online.target nftables.service ufw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/sbin/nft -c -f /var/lib/network-lab/nat.nft
+ExecStart=/usr/sbin/nft -f /var/lib/network-lab/nat.nft
+ExecStartPost=/bin/sh -ec '/usr/sbin/nft list chain ip lab_nat postrouting | /usr/bin/grep -q masquerade'
+ExecReload=/usr/sbin/nft -f /var/lib/network-lab/nat.nft
+
+[Install]
+WantedBy=multi-user.target

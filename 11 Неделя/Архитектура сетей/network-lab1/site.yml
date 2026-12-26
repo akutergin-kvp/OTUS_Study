@@ -1,0 +1,238 @@
+---
+- name: Configure the network lab
+  hosts: routers:servers
+  order: inventory
+  strategy: linear
+  gather_facts: false
+  any_errors_fatal: true
+  become: true
+  vars_files:
+    - topology.yml
+  vars:
+    lab_dns: ["1.1.1.1", "8.8.8.8"]
+    reboot_all: true
+    nat_gateway: "10.0.2.2"
+    machine: "{{ machines[inventory_hostname] }}"
+  tasks:
+    - name: Wait for SSH and Python
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+        connect_timeout: 30
+        sleep: 10
+
+    - name: Wait for cloud-init
+      ansible.builtin.command: timeout 600 cloud-init status --wait
+      changed_when: false
+      register: cloud
+      failed_when: cloud.rc not in [0, 2]
+
+    - name: Report cloud-init warnings
+      ansible.builtin.debug:
+        var: cloud.stdout
+      when: cloud.rc == 2
+
+    - name: Check Ubuntu repository DNS
+      ansible.builtin.command: timeout 15 getent ahostsv4 {{ item }}
+      loop: &repos [archive.ubuntu.com, security.ubuntu.com]
+      register: dns_test
+      failed_when: false
+      changed_when: false
+
+    - name: Configure lab DNS only if resolution failed
+      when:
+        - lab_dns | length > 0
+        - dns_test.results | selectattr('rc', 'ne', 0) | list | length > 0
+      block:
+        - name: Create resolver directory
+          ansible.builtin.file:
+            path: /run/systemd/resolved.conf.d
+            state: directory
+            mode: "0755"
+
+        - name: Provide temporary DNS until Netplan takes over
+          ansible.builtin.copy:
+            dest: /run/systemd/resolved.conf.d/90-network-lab.conf
+            mode: "0644"
+            content: |
+              [Resolve]
+              DNS={{ lab_dns | join(' ') }}
+              Domains=~.
+
+        - name: Restart the resolver
+          ansible.builtin.systemd_service:
+            name: systemd-resolved
+            state: restarted
+
+    - name: Verify DNS before APT
+      ansible.builtin.command: timeout 20 getent ahostsv4 {{ item }}
+      loop: *repos
+      register: dns
+      until: dns.rc == 0
+      retries: 3
+      delay: 5
+      changed_when: false
+
+    - name: Update package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 180
+        update_cache_retries: 2
+      register: apt_result
+      retries: 3
+      delay: 20
+      until: apt_result is succeeded
+
+    - name: Install network diagnostic tools
+      ansible.builtin.apt:
+        name:
+          - curl
+          - iputils-ping
+          - traceroute
+        state: present
+        lock_timeout: 180
+      register: packages
+      retries: 2
+      delay: 15
+      until: packages is succeeded
+
+    - name: Create the network lab directory
+      ansible.builtin.file:
+        path: /var/lib/network-lab
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Find the management interface by its directly connected NAT gateway
+      ansible.builtin.command: ip -j -4 route get {{ nat_gateway }}
+      changed_when: false
+      register: nat_path
+
+    - name: Require direct access to the management gateway
+      ansible.builtin.assert:
+        that:
+          - (nat_path.stdout | from_json | first).gateway is not defined
+
+    - name: Remember the management interface
+      ansible.builtin.set_fact:
+        nat_device: "{{ (nat_path.stdout | from_json | first).dev }}"
+
+    - name: Read the current VirtualBox NAT MAC
+      ansible.builtin.command: cat /sys/class/net/{{ nat_device }}/address
+      register: mac_read
+      changed_when: false
+
+    - name: Set the MAC for Netplan
+      ansible.builtin.set_fact:
+        nat_mac: "{{ mac_read.stdout | trim | lower }}"
+
+    - name: Enable IPv4 forwarding on the routers
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-network-lab.conf
+        content: "net.ipv4.ip_forward = 1\n"
+        owner: root
+        group: root
+        mode: "0644"
+      when: "'routers' in group_names"
+
+    - name: Apply the kernel settings
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-network-lab.conf
+      changed_when: false
+      when: "'routers' in group_names"
+
+    - name: Configure internet access on inetRouter
+      when: inventory_hostname == 'inetRouter'
+      block:
+        - name: Install nftables
+          ansible.builtin.apt:
+            lock_timeout: 180
+            name: nftables
+            state: present
+
+        - name: Generate the masquerading rule
+          ansible.builtin.template:
+            src: templates/lab-nat.nft.j2
+            dest: /var/lib/network-lab/nat.nft
+            owner: root
+            group: root
+            mode: "0600"
+            validate: /usr/sbin/nft -c -f %s
+          register: nat_rule
+
+        - name: Install the systemd service unit that restores NAT
+          ansible.builtin.copy:
+            src: files/network-lab-nat.service
+            dest: /etc/systemd/system/network-lab-nat.service
+            owner: root
+            group: root
+            mode: "0644"
+          register: nat_unit
+
+        - name: Inspect active NAT before deciding to restart
+          ansible.builtin.command: nft list chain ip lab_nat postrouting
+          register: live_nat
+          changed_when: false
+          failed_when: false
+
+        - name: Enable masquerading
+          ansible.builtin.systemd_service:
+            name: network-lab-nat.service
+            enabled: true
+            daemon_reload: true
+            state: "{{ 'restarted' if (nat_rule.changed or nat_unit.changed or live_nat.rc != 0 or 'masquerade' not in live_nat.stdout) else 'started' }}"
+
+    - name: Create the cloud-init configuration directory
+      ansible.builtin.file:
+        path: /etc/cloud/cloud.cfg.d
+        state: directory
+        mode: "0755"
+
+    - name: Disable cloud-init network configuration generation
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-network-lab.cfg
+        content: "network: {config: disabled}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Generate the Netplan configuration
+      ansible.builtin.template:
+        src: templates/netplan.yml.j2
+        dest: /var/lib/network-lab/netplan.yml
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Install the validated Netplan configuration
+      ansible.builtin.script: files/install-lab-netplan
+      register: netplan_install
+      changed_when: "'NETPLAN_CHANGED' in netplan_install.stdout"
+
+    - name: Show the backup location
+      ansible.builtin.debug:
+        var: netplan_install.stdout
+      when: netplan_install.changed
+
+    - name: Reboot all selected VMs together after configuration
+      ansible.builtin.reboot:
+        reboot_timeout: 1800
+        connect_timeout: 30
+        post_reboot_delay: 15
+      when: (reboot_all | bool) or netplan_install.changed
+
+    - name: Check that the gateway restored NAT after boot
+      ansible.builtin.command: nft list chain ip lab_nat postrouting
+      register: nat_loaded
+      changed_when: false
+      until: nat_loaded.rc == 0 and 'masquerade' in nat_loaded.stdout and nat_device in nat_loaded.stdout
+      retries: 6
+      delay: 5
+      when: inventory_hostname == 'inetRouter'
+
+    - name: Check forwarding after reboot
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: forwarding
+      changed_when: false
+      failed_when: forwarding.stdout != '1'
+      when: "'routers' in group_names"

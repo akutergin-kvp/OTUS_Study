@@ -1,0 +1,9 @@
+table ip lab_nat
+delete table ip lab_nat
+
+table ip lab_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "{{ nat_device }}" ip saddr { 192.168.0.0/28, 192.168.0.32/28, 192.168.0.64/26, 192.168.1.0/24, 192.168.2.0/24, 192.168.255.0/30, 192.168.255.4/30, 192.168.255.8/30 } counter masquerade
+    }
+}

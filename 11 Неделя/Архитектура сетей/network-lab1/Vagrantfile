@@ -1,0 +1,62 @@
+require "yaml"
+
+machines = YAML.safe_load(
+  File.read(File.join(__dir__, "topology.yml"))
+).fetch("machines")
+
+Vagrant.configure("2") do |config|
+
+  config.vm.box = "ubuntu/jammy64"
+
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.box_check_update = false
+
+  config.vm.boot_timeout = 1800
+
+  config.vm.network "forwarded_port", guest: 22, host: 2222,
+    id: "ssh", host_ip: "127.0.0.1", auto_correct: true
+
+  machines.each do |name, machine|
+
+    config.vm.define name do |box|
+
+      box.vm.hostname = name.downcase
+
+      box.vm.provider "virtualbox" do |vb|
+
+        vb.memory = 1536
+        vb.cpus = 1
+
+        vb.gui = false
+
+        vb.customize [
+          "modifyvm", :id,
+          "--paravirt-provider=default",
+          "--ioapic=on",
+          "--nested-paging=on"
+        ]
+
+        machine.fetch("links").each_with_index do |link, index|
+
+          adapter = index + 2
+
+          mac = format(
+            "0242AA00%02X%02X",
+            machine.fetch("id"),
+            adapter
+          )
+
+          vb.customize [
+            "modifyvm", :id,
+            "--nic#{adapter}", "intnet",
+            "--intnet#{adapter}", link.fetch("segment"),
+            "--macaddress#{adapter}", mac,
+            "--cableconnected#{adapter}", "on"
+          ]
+
+        end
+      end
+    end
+  end
+end
