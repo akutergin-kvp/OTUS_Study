@@ -1,0 +1,17 @@
+$TTL 60
+$ORIGIN {{ item.value.origin }}.
+@ IN SOA ns01.{{ item.value.origin }}. hostmaster.{{ item.value.origin }}. (
+    {{ item.value.serial }} ; serial
+    60                     ; refresh
+    30                     ; retry
+    3600                   ; expire
+    60                     ; negative TTL
+)
+@ IN NS ns01
+@ IN NS ns02
+
+ns01 IN A {{ dns_primary_ip }}
+ns02 IN A {{ dns_secondary_ip }}
+{% for record in item.value.records %}
+{{ record.owner }} IN A {{ record.address }}
+{% endfor %}

@@ -1,0 +1,39 @@
+---
+dns_primary_ip: 192.168.50.10
+dns_secondary_ip: 192.168.50.11
+
+dns_views:
+  - name: client1
+    address: 192.168.50.15
+    key: xfr-client1
+    other_key: xfr-client2
+    zones:
+      - dns.lab.client1
+      - newdns.lab.client1
+  - name: client2
+    address: 192.168.50.16
+    key: xfr-client2
+    other_key: xfr-client1
+    zones:
+      - dns.lab.client2
+
+dns_zones:
+  dns.lab.client1:
+    origin: dns.lab
+    serial: 1
+    records:
+      - { owner: web1, address: 192.168.50.15 }
+
+  dns.lab.client2:
+    origin: dns.lab
+    serial: 1
+    records:
+      - { owner: web1, address: 192.168.50.15 }
+      - { owner: web2, address: 192.168.50.16 }
+
+  newdns.lab.client1:
+    origin: newdns.lab
+    serial: 1
+    records:
+      - { owner: www, address: 192.168.50.15 }
+      - { owner: www, address: 192.168.50.16 }

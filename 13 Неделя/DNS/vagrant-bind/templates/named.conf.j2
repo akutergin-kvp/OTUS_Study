@@ -1,0 +1,47 @@
+options {
+    directory "/var/named";
+    listen-on port 53 { {{ dns_ip }}; };
+    listen-on-v6 { none; };
+    recursion no;
+    allow-query { none; };
+    allow-query-cache { none; };
+    allow-transfer { none; };
+};
+
+{% for view in dns_views %}
+key "{{ view.key }}" {
+    algorithm hmac-sha256;
+    secret "{{ lookup('ansible.builtin.file', playbook_dir ~ '/.lab-secrets/' ~ view.key) | trim }}";
+};
+{% endfor %}
+
+{% for view in dns_views %}
+view "{{ view.name }}" {
+    match-clients { !key "{{ view.other_key }}"; key "{{ view.key }}"; {{ view.address }}; };
+    allow-query { {{ view.address }}; key "{{ view.key }}"; };
+
+{% for zone_file in view.zones %}
+    zone "{{ dns_zones[zone_file].origin }}" IN {
+{% if 'primary' in group_names %}
+        type master;
+        file "{{ zone_file }}";
+        allow-update { none; };
+        allow-transfer { key "{{ view.key }}"; };
+        notify explicit;
+        also-notify { {{ dns_secondary_ip }} key "{{ view.key }}"; };
+{% else %}
+        type slave;
+        file "slaves/{{ zone_file }}";
+        masters { {{ dns_primary_ip }} key "{{ view.key }}"; };
+        allow-notify { key "{{ view.key }}"; };
+        notify no;
+{% endif %}
+    };
+{% endfor %}
+};
+
+{% endfor %}
+view "default-deny" {
+    match-clients { any; };
+    allow-query { none; };
+};

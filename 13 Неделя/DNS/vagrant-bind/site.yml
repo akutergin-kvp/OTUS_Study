@@ -1,0 +1,139 @@
+---
+- name: Prepare the VMs and enable SELinux enforcing mode
+  hosts: all
+  become: true
+  tasks:
+    - name: Get the current SELinux mode
+      ansible.builtin.command: getenforce
+      register: selinux_mode
+      changed_when: false
+
+    - name: Verify that the SELinux policy is loaded
+      ansible.builtin.assert:
+        that:
+          - selinux_mode.stdout in ['Enforcing', 'Permissive']
+        fail_msg: "SELinux is disabled. Enable SELinux in the VM image and reboot the VM before continuing."
+
+    - name: Configure SELinux to start in enforcing mode at boot
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: '^SELINUX='
+        line: SELINUX=enforcing
+
+    - name: Switch SELinux to enforcing mode now
+      ansible.builtin.command: setenforce 1
+      when: selinux_mode.stdout == 'Permissive'
+
+    - name: Install DNS utilities
+      ansible.builtin.dnf:
+        name: bind-utils
+        state: present
+
+- name: Configure the primary and secondary BIND servers
+  hosts: dns_servers
+  serial: 1
+  order: inventory
+  become: true
+  vars_files:
+    - dns-vars.yml
+  tasks:
+    - name: Install BIND and SELinux utilities
+      ansible.builtin.dnf:
+        name:
+          - bind
+          - policycoreutils
+        state: present
+
+    - name: Install zone files on the primary server
+      ansible.builtin.template:
+        src: templates/zone.j2
+        dest: "/var/named/{{ item.key }}"
+        owner: root
+        group: named
+        mode: "0640"
+        validate: "/usr/sbin/named-checkzone {{ item.value.origin }} %s"
+      loop: "{{ dns_zones | dict2items }}"
+      when: "'primary' in group_names"
+      notify: Reload BIND configuration and zones
+
+    - name: Install the BIND configuration with TSIG
+      ansible.builtin.template:
+        src: templates/named.conf.j2
+        dest: /etc/named.conf
+        owner: root
+        group: named
+        mode: "0640"
+        validate: /usr/sbin/named-checkconf -z %s
+      no_log: true
+      diff: false
+      notify: Reload BIND configuration and zones
+
+    - name: Restore the default SELinux contexts
+      ansible.builtin.command: restorecon -Rv /etc/named.conf /var/named
+      register: dns_contexts
+      changed_when: dns_contexts.stdout | length > 0
+
+    - name: Allow DNS traffic if firewalld is running
+      ansible.builtin.script: "files/open-lab-dns.sh {{ dns_ip }}"
+      register: dns_firewall
+      changed_when: "'DNS_FIREWALL_CHANGED' in dns_firewall.stdout"
+
+    - name: Start BIND and enable it at boot
+      ansible.builtin.systemd_service:
+        name: named
+        state: started
+        enabled: true
+
+    - name: Apply the BIND configuration and zone changes
+      ansible.builtin.meta: flush_handlers
+
+  handlers:
+    - name: Reload BIND configuration and zones
+      ansible.builtin.systemd_service:
+        name: named
+        state: reloaded
+
+- name: Configure DNS clients to resolve lab hostnames
+  hosts: dns_clients
+  become: true
+  tasks:
+    - name: Install dnsmasq for the NetworkManager DNS plugin
+      ansible.builtin.dnf:
+        name: dnsmasq
+        state: present
+
+    - name: Create the DNS plugin configuration directory
+      ansible.builtin.file:
+        path: /etc/NetworkManager/dnsmasq.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Forward queries for the lab zones to ns01 and ns02
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/dnsmasq.d/90-bind-lab.conf
+        content: |
+          server=/dns.lab/newdns.lab/192.168.50.10
+          server=/dns.lab/newdns.lab/192.168.50.11
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload NetworkManager
+
+    - name: Enable the local DNS plugin
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/90-bind-lab.conf
+        content: |
+          [main]
+          dns=dnsmasq
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload NetworkManager
+
+  handlers:
+    - name: Reload NetworkManager
+      ansible.builtin.systemd_service:
+        name: NetworkManager
+        state: reloaded
