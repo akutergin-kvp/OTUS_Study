@@ -1,0 +1,89 @@
+---
+- name: Install OpenVPN and configure test tunnels
+  hosts: vpn_servers:vpn_clients
+  become: true
+  vars:
+    pki_dir: "{{ playbook_dir }}/.vpn-pki"
+    is_vpn_server: "{{ 'vpn_servers' in group_names }}"
+    config_role: "{{ 'server' if (is_vpn_server | bool) else 'client' }}"
+    benchmark_tunnels:
+      - name: bench-tun
+        kind: tun
+        device: tun-bench
+        port: 1194
+        network: 10.77.10.0
+        tls_key: bench-tls.key
+        peer_cn: vpn-bench
+      - name: bench-tap
+        kind: tap
+        device: tap-bench
+        port: 1195
+        tls_key: bench-tls.key
+        peer_cn: vpn-bench
+    ras_tunnel:
+      - name: ras
+        kind: tun
+        device: tun-ras
+        port: 1207
+        network: 10.77.30.0
+        tls_key: ras-tls.key
+        peer_cn: vpn-ras
+    server_files:
+      - ca.crt
+      - vpn-lab-server.crt
+      - vpn-lab-server.key
+      - bench-tls.key
+      - ras-tls.key
+    client_files:
+      - ca.crt
+      - vpn-bench.crt
+      - vpn-bench.key
+      - bench-tls.key
+  tasks:
+    - name: Install the required packages
+      ansible.builtin.apt:
+        name:
+          - openvpn
+          - iperf3
+          - iputils-ping
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the OpenVPN key directory
+      ansible.builtin.file:
+        path: /etc/openvpn/lab
+        owner: root
+        group: root
+        state: directory
+        mode: "0700"
+
+    - name: Install certificates and private keys for the VM role
+      ansible.builtin.copy:
+        src: "{{ pki_dir }}/{{ item }}"
+        dest: "/etc/openvpn/lab/{{ item }}"
+        owner: root
+        group: root
+        mode: "0600"
+      diff: false
+      register: vpn_pki
+      loop: "{{ server_files if (is_vpn_server | bool) else client_files }}"
+
+    - name: Install the OpenVPN configuration files
+      ansible.builtin.template:
+        src: "templates/{{ config_role }}.conf.j2"
+        dest: "/etc/openvpn/{{ config_role }}/{{ item.name }}.conf"
+        owner: root
+        group: root
+        mode: "0600"
+      register: vpn_configs
+      loop: "{{ benchmark_tunnels + (ras_tunnel if (is_vpn_server | bool) else []) }}"
+
+    - name: Enable the OpenVPN services and apply configuration changes
+      ansible.builtin.systemd_service:
+        name: "openvpn-{{ config_role }}@{{ item.item.name }}.service"
+        enabled: true
+        state: "{{ 'restarted' if (item.changed or vpn_pki.changed) else 'started' }}"
+      loop: "{{ vpn_configs.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"

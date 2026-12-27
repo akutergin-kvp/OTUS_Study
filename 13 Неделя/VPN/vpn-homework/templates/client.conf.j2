@@ -1,0 +1,20 @@
+client
+remote 192.168.56.10 {{ item.port }}
+proto udp4
+nobind
+dev {{ item.device }}
+dev-type {{ item.kind }}
+
+ca /etc/openvpn/lab/ca.crt
+cert /etc/openvpn/lab/vpn-bench.crt
+key /etc/openvpn/lab/vpn-bench.key
+tls-crypt /etc/openvpn/lab/bench-tls.key
+tls-version-min 1.2
+remote-cert-tls server
+verify-x509-name vpn-lab-server name
+data-ciphers AES-128-GCM
+allow-compression no
+tun-mtu 1400
+persist-key
+persist-tun
+verb 3

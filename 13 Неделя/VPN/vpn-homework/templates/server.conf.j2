@@ -1,0 +1,33 @@
+local 192.168.56.10
+port {{ item.port }}
+proto udp4
+dev {{ item.device }}
+dev-type {{ item.kind }}
+{% if item.kind == 'tap' %}
+mode server
+tls-server
+ifconfig 10.77.20.1 255.255.255.0
+ifconfig-pool 10.77.20.20 10.77.20.49 255.255.255.0
+push "route-gateway 10.77.20.1"
+{% else %}
+topology subnet
+server {{ item.network }} 255.255.255.0
+{% endif %}
+
+ca /etc/openvpn/lab/ca.crt
+cert /etc/openvpn/lab/vpn-lab-server.crt
+key /etc/openvpn/lab/vpn-lab-server.key
+dh none
+tls-crypt /etc/openvpn/lab/{{ item.tls_key }}
+tls-version-min 1.2
+remote-cert-tls client
+verify-x509-name {{ item.peer_cn }} name
+data-ciphers AES-128-GCM
+allow-compression no
+{% if item.name != 'ras' %}
+tun-mtu 1400
+{% endif %}
+keepalive 10 60
+persist-key
+persist-tun
+verb 3
